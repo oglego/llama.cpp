@@ -3383,6 +3383,86 @@ private:
                     res->id = task.id;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_GET_CVEC:
+                {
+                    auto res = std::make_unique<server_task_result_get_cvec>();
+                    res->id    = task.id;
+                    res->cvecs = params_base.control_vectors;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_CVEC:
+                {
+                    auto & cvecs = params_base.control_vectors;
+
+                    for (const auto & [id, scale] : task.set_cvec) {
+                        if (id < 0 || (size_t) id >= cvecs.size()) {
+                            send_error(task, string_format("Invalid control vector id: %d", id), ERROR_TYPE_INVALID_REQUEST);
+                            return true;
+                        }
+                    }
+
+                    // a control vector is global to the context, wait until no slot is generating
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            SRV_DBG("slot %d is busy, defer control vector update, id_task = %d\n", slot.id, task.id);
+                            queue_tasks.defer(std::move(task));
+                            return true;
+                        }
+                    }
+
+                    auto new_cvecs = cvecs;
+                    for (const auto & [id, scale] : task.set_cvec) {
+                        new_cvecs[id].strength = scale;
+                    }
+
+                    // vectors with scale 0 are skipped, if none is left the control vector is disabled
+                    std::vector<common_control_vector_load_info> active;
+                    for (const auto & cvec : new_cvecs) {
+                        if (cvec.strength != 0.0f) {
+                            active.push_back(cvec);
+                        }
+                    }
+
+                    int err = 0;
+                    if (active.empty()) {
+                        err = llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, 0, 0);
+                    } else {
+                        const auto data = common_control_vector_load(active, llama_model_n_layer(model_tgt));
+                        if (data.n_embd == -1) {
+                            send_error(task, "Failed to load control vectors", ERROR_TYPE_SERVER);
+                            return true;
+                        }
+                        err = llama_set_adapter_cvec(
+                                ctx_tgt,
+                                data.data.data(),
+                                data.data.size(),
+                                data.n_embd,
+                                params_base.control_vector_layer_start,
+                                params_base.control_vector_layer_end);
+                    }
+                    if (err) {
+                        send_error(task, "Failed to apply control vectors", ERROR_TYPE_SERVER);
+                        return true;
+                    }
+
+                    for (const auto & [id, scale] : task.set_cvec) {
+                        SRV_INF("set control vector idx=%d scale=%f\n", id, scale);
+                    }
+                    cvecs = std::move(new_cvecs);
+
+                    // cached prompts were computed with the old control vector, they are not valid anymore
+                    for (auto & slot : slots) {
+                        slot.prompt_clear();
+                    }
+                    if (prompt_cache) {
+                        prompt_cache->states.clear();
+                        prompt_cache->update();
+                    }
+
+                    auto res = std::make_unique<server_task_result_apply_cvec>();
+                    res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
         }
 
         return true;
@@ -6655,6 +6735,64 @@ void server_routes::init_routes() {
         }
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_cvectors = [this](const server_http_req & req) {
+        auto res = create_response();
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_CVEC);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_get_cvec*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_cvectors = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        if (!body.is_array()) {
+            res->error(format_error_response("Request body must be an array", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SET_CVEC);
+            task.id = rd.get_new_id();
+            task.set_cvec = parse_lora_request(body); // same format: [{"id": 0, "scale": 0.5}, ...]
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_apply_cvec*>(result.get()) != nullptr);
         res->ok(result->to_json());
         return res;
     };

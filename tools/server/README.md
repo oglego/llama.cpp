@@ -1364,6 +1364,36 @@ To know the `id` of the adapter, use GET `/lora-adapters`
 ]
 ```
 
+### GET `/cvectors`: Get list of all control vectors
+
+Returns the control vectors loaded at startup with `--control-vector` / `--control-vector-scaled`. Vectors are listed in the order they were given on the command line.
+
+**Response format**
+
+```json
+[
+    {"id": 0, "path": "ornate_vs_simple.gguf", "scale": 0.7},
+    {"id": 1, "path": "narration_vs_dialogue.gguf", "scale": 0.2}
+]
+```
+
+### POST `/cvectors`: Rescale control vectors
+
+Changes the scale of already loaded control vectors, without restarting the server or reloading the model. New files cannot be loaded at runtime. Set a scale to 0 to disable a vector. Ids not listed in the request keep their current scale.
+
+**Request format**
+
+```json
+[
+  {"id": 0, "scale": 0.5},
+  {"id": 1, "scale": 0.0}
+]
+```
+
+Notes:
+- A control vector applies to the whole context. If a request is being processed, the update waits until all slots are idle.
+- Cached prompts (slot KV cache and `--cache-ram`) were computed with the old vectors, so they are discarded on every update. The next request re-processes its prompt.
+
 ## OpenAI-compatible API Endpoints
 
 ### GET `/v1/models`: OpenAI-compatible Model Info API

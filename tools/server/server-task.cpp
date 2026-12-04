@@ -1743,3 +1743,27 @@ json server_task_result_get_lora::to_json() {
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
 }
+
+//
+// server_task_result_get_cvec
+//
+
+json server_task_result_get_cvec::to_json() {
+    json result = json::array();
+    for (size_t i = 0; i < cvecs.size(); ++i) {
+        result.push_back({
+            {"id",    i},
+            {"path",  cvecs[i].fname},
+            {"scale", cvecs[i].strength},
+        });
+    }
+    return result;
+}
+
+//
+// server_task_result_apply_cvec
+//
+
+json server_task_result_apply_cvec::to_json() {
+    return json {{ "success", true }};
+}

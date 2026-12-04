@@ -31,6 +31,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_GET_CVEC,
+    SERVER_TASK_TYPE_SET_CVEC,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -246,6 +248,9 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // used by SERVER_TASK_TYPE_SET_CVEC
+    std::map<int, float> set_cvec; // mapping control vector ID -> scale
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -686,6 +691,16 @@ struct server_task_result_get_lora : server_task_result {
 };
 
 struct server_task_result_apply_lora : server_task_result {
+    virtual json to_json() override;
+};
+
+struct server_task_result_get_cvec : server_task_result {
+    std::vector<common_control_vector_load_info> cvecs;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_apply_cvec : server_task_result {
     virtual json to_json() override;
 };
 
