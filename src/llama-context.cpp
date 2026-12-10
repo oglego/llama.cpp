@@ -1804,6 +1804,14 @@ bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_
     return true;
 }
 
+void llama_context::set_adapter_cvec_renorm(bool renorm) {
+    LLAMA_LOG_DEBUG("%s: renorm = %d\n", __func__, (int) renorm);
+
+    cvec->renorm = renorm;
+
+    sched_need_reserve = true;
+}
+
 bool llama_context::set_adapter_cvec(
             const float * data,
                  size_t   len,
@@ -4904,6 +4912,14 @@ int32_t llama_set_adapters_lora(
     }
 
     ctx->set_adapters_lora(adapters, n_adapters, scales);
+
+    return 0;
+}
+
+int32_t llama_set_adapter_cvec_renorm(
+        llama_context * ctx,
+                 bool   renorm) {
+    ctx->set_adapter_cvec_renorm(renorm);
 
     return 0;
 }

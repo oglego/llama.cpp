@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -61,6 +62,15 @@ struct callback_data {
     int n_layers = 0;
     int n_tokens = 0;
     bool is_eval_pos = true;
+
+    // we capture n_layers-1 consecutive layers, l_out-il_lo ... l_out-(il_lo + n_layers - 2)
+    // il_lo = 0: legacy window (drops the last layer); il_lo = 1: layers 1..n_layers-1, which is what a
+    // control vector "direction.k" is applied to at inference (there is no tensor for layer 0)
+    int il_lo = 0;
+
+    // running sum of last-token hidden-state norms per captured layer (diagnostics for choosing a scale)
+    std::vector<double> hnorm_sum;
+    size_t hnorm_n = 0;
 
     // each element of the vector correspond to one layer
     std::vector<struct ggml_tensor *> v_pos; // vector of matrices of size [n_embd, n_tokens]
@@ -112,6 +122,34 @@ struct callback_data {
             v_diff_filtered.push_back(diff_filtered);
         }
         return v_diff_filtered; // for convenient, we return the result std::vector
+    }
+
+    // ICV-style: one row per layer = h(pos)[last real token] - h(neg)[last real token]
+    // i_pos / i_neg are the indices of the last non-padding token in each sequence
+    std::vector<struct ggml_tensor *> calc_diff_last(size_t i_pos, size_t i_neg) {
+        for (size_t il = 0; il < v_pos.size(); il++) {
+            const int64_t n_embd = v_pos[il]->ne[0];
+            GGML_ASSERT((int64_t) i_pos < v_pos[il]->ne[1] && (int64_t) i_neg < v_neg[il]->ne[1]);
+            struct ggml_tensor * d = ggml_new_tensor_2d(ctx_ggml, GGML_TYPE_F32, n_embd, 1);
+            ggml_format_name(d, "diff_last_%s", v_pos[il]->name);
+            d->data = malloc(ggml_nbytes(d));
+            const float * a = (const float *) v_pos[il]->data + i_pos * n_embd;
+            const float * b = (const float *) v_neg[il]->data + i_neg * n_embd;
+            float * out = (float *) d->data;
+            double na = 0.0, nb = 0.0;
+            for (int64_t j = 0; j < n_embd; j++) {
+                out[j] = a[j] - b[j];
+                na += (double) a[j] * a[j];
+                nb += (double) b[j] * b[j];
+            }
+            if (hnorm_sum.size() != v_pos.size()) {
+                hnorm_sum.assign(v_pos.size(), 0.0);
+            }
+            hnorm_sum[il] += std::sqrt(na) + std::sqrt(nb);
+            v_diff_filtered.push_back(d);
+        }
+        hnorm_n += 2;
+        return v_diff_filtered;
     }
 
     // delete zero rows from a given 2D tensor
@@ -274,6 +312,8 @@ struct tokenized_prompt {
     std::vector<llama_token> tokens_pos;
     std::vector<llama_token> tokens_neg;
     size_t max_seq_len;
+    size_t n_pos = 0; // real (unpadded) lengths
+    size_t n_neg = 0;
 
     tokenized_prompt(llama_context * ctx, std::string pos, std::string neg) {
         const llama_model * model = llama_get_model(ctx);
@@ -281,6 +321,8 @@ struct tokenized_prompt {
         const bool add_bos = llama_vocab_get_add_bos(vocab);
         tokens_pos = common_tokenize(ctx, pos, add_bos, true);
         tokens_neg = common_tokenize(ctx, neg, add_bos, true);
+        n_pos = tokens_pos.size();
+        n_neg = tokens_neg.size();
         max_seq_len = std::max(tokens_pos.size(), tokens_neg.size());
         padding_seq(ctx, tokens_pos, max_seq_len);
         padding_seq(ctx, tokens_neg, max_seq_len);
@@ -339,14 +381,169 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
 
+    // names are "l_out-<il>"; keep only the n_layers-1 layers of the capture window
+    int il = -1;
+    if (sscanf(t->name, "l_out-%d", &il) == 1 && (il < cb_data->il_lo || il >= cb_data->il_lo + cb_data->n_layers - 1)) {
+        return true;
+    }
+
     // save the tensor to current context
     cb_data->save_tensor_for_layer(t);
+    return true;
+}
+
+// In-Context Vectors (Liu et al. 2023), paired case:
+//   * d_i = h(y_i) - h(x_i), where h concatenates the last-token state of every layer (one row per pair)
+//   * ICV = first principal direction of {d_i} over the *concatenated* (L x n_embd) space, unit norm overall
+//     (maximiser of eq. 2 s.t. |h| = 1; uncentered, as in the proof of Lemma 1)
+// The sign of a principal direction is arbitrary, so we orient it towards mean(d_i), i.e. towards y.
+// Since m (number of pairs) is tiny compared to L*n_embd, we solve the m x m Gram problem instead.
+static bool run_icv(train_context & ctx, const std::vector<double> & hnorm_sum, size_t hnorm_n) {
+    const int L      = ctx.n_layers - 1;
+    const int n_embd = ctx.n_embd;
+
+    const size_t row_bytes = (size_t) n_embd * sizeof(float);
+    const size_t m = ctx.v_diff_tmp[0].size() / row_bytes;
+    if (m == 0) {
+        fprintf(stderr, "%s: no differences collected\n", __func__);
+        return false;
+    }
+    std::vector<const float *> d(L);
+    for (int il = 0; il < L; il++) {
+        if (ctx.v_diff_tmp[il].size() != m * row_bytes) {
+            fprintf(stderr, "%s: inconsistent row count at layer %d\n", __func__, il);
+            return false;
+        }
+        d[il] = (const float *) ctx.v_diff_tmp[il].data();
+    }
+
+    // Gram matrix G_ij = <d_i, d_j> over all layers (double accumulation)
+    std::vector<double> G(m * m, 0.0);
+    for (int il = 0; il < L; il++) {
+        for (size_t i = 0; i < m; i++) {
+            for (size_t j = 0; j <= i; j++) {
+                const float * a = d[il] + i * n_embd;
+                const float * b = d[il] + j * n_embd;
+                double acc = 0.0;
+                for (int c = 0; c < n_embd; c++) {
+                    acc += (double) a[c] * b[c];
+                }
+                G[i * m + j] += acc;
+                if (i != j) {
+                    G[j * m + i] += acc;
+                }
+            }
+        }
+    }
+    double trace = 0.0;
+    for (size_t i = 0; i < m; i++) {
+        trace += G[i * m + i];
+    }
+    if (!(trace > 0.0)) {
+        fprintf(stderr, "%s: all differences are zero (are positive and negative prompts identical?)\n", __func__);
+        return false;
+    }
+
+    // power iteration (deterministic, non-degenerate start)
+    std::vector<double> u(m), w(m);
+    for (size_t i = 0; i < m; i++) {
+        u[i] = 1.0 + 0.01 * (double) ((i * 2654435761u) % 1000u) / 1000.0;
+    }
+    double eig = 0.0;
+    for (int iter = 0; iter < 5000; iter++) {
+        double nrm = 0.0;
+        for (size_t i = 0; i < m; i++) {
+            double s = 0.0;
+            for (size_t j = 0; j < m; j++) {
+                s += G[i * m + j] * u[j];
+            }
+            w[i] = s;
+            nrm += s * s;
+        }
+        nrm = std::sqrt(nrm);
+        if (nrm == 0.0) {
+            break;
+        }
+        double delta = 0.0;
+        for (size_t i = 0; i < m; i++) {
+            const double ui = w[i] / nrm;
+            delta += std::fabs(ui - u[i]);
+            u[i] = ui;
+        }
+        const bool converged = std::fabs(nrm - eig) <= 1e-12 * nrm && delta < 1e-12;
+        eig = nrm;
+        if (converged) {
+            break;
+        }
+    }
+
+    // v = sum_i u_i d_i  (per layer segment), then global unit norm
+    std::vector<std::vector<double>> v(L, std::vector<double>(n_embd, 0.0));
+    double vnorm2 = 0.0, dot_mean = 0.0;
+    for (int il = 0; il < L; il++) {
+        for (int c = 0; c < n_embd; c++) {
+            double s = 0.0, mean = 0.0;
+            for (size_t i = 0; i < m; i++) {
+                const double x = d[il][i * n_embd + c];
+                s    += u[i] * x;
+                mean += x;
+            }
+            mean /= (double) m;
+            v[il][c] = s;
+            vnorm2  += s * s;
+            dot_mean += s * mean;
+        }
+    }
+    const double vnorm = std::sqrt(vnorm2);
+    if (!(vnorm > 0.0)) {
+        fprintf(stderr, "%s: degenerate principal direction\n", __func__);
+        return false;
+    }
+    const double sign = dot_mean < 0.0 ? -1.0 : 1.0;
+
+    std::vector<double> ratios;
+    printf("\n%s: %zu pair(s), top eigenvalue explains %.1f%% of the (uncentered) energy\n", __func__, m, 100.0 * eig / trace);
+    if (m > 1 && eig / trace < 0.5) {
+        printf("%s: warning: the pairs do not share one dominant direction, the vector may be weak\n", __func__);
+    }
+    printf("%s: layer   |segment|   mean|h|   |h|/|segment|\n", __func__);
+    for (int il = 0; il < L; il++) {
+        double s2 = 0.0;
+        for (int c = 0; c < n_embd; c++) {
+            const double x = sign * v[il][c] / vnorm;
+            ggml_set_f32_1d(ctx.v_final[il], c, (float) x);
+            s2 += x * x;
+        }
+        ggml_format_name(ctx.v_final[il], "direction.%zu", (size_t) il + 1);
+
+        const double seg = std::sqrt(s2);
+        if (hnorm_n > 0 && (int) hnorm_sum.size() == L) {
+            const double hn = hnorm_sum[il] / (double) hnorm_n;
+            printf("%s: %5d   %9.5f  %8.2f  %10.1f\n", __func__, il + 1, seg, hn, seg > 0 ? hn / seg : 0.0);
+            if (seg > 0) {
+                ratios.push_back(hn / seg);
+            }
+        }
+    }
+    if (!ratios.empty()) {
+        std::sort(ratios.begin(), ratios.end());
+        const double R = ratios[ratios.size() / 2];
+        printf("%s: median |h|/|segment| = %.1f. With --control-vector-renorm, a scale of ~%.1f shifts the\n"
+               "%s: median layer by ~10%% of its norm (rule of thumb: sweep %.1f .. %.1f)\n",
+               __func__, R, 0.1 * R, __func__, 0.02 * R, 0.3 * R);
+    }
     return true;
 }
 
 static bool get_hidden_layers(llama_context * ctx, std::vector<llama_token> & tokens) {
     llama_memory_clear(llama_get_memory(ctx), true);
     common_batch batch = common_batch_get_one(ctx, tokens);
+    // ask for an output at every position: otherwise the graph is free to drop rows
+    // before the last layer (and some models, e.g. gemma3n/gemma4 with shared-KV
+    // layers, drop them partway through), so l_out would no longer have n_tokens rows
+    for (size_t i = 0; i < tokens.size(); i++) {
+        batch.set_output((int32_t) i, true);
+    }
     if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
         fprintf(stderr, "%s : failed to eval\n", __func__);
         return false;
@@ -382,11 +579,11 @@ static int prepare_entries(common_params & params, train_context & ctx_train) {
     // load prompts
     std::vector<std::string> positive_prompts = ctrlvec_load_prompt_file(params.cvector_positive_file, true);
     std::vector<std::string> negative_prompts = ctrlvec_load_prompt_file(params.cvector_negative_file, true);
-    if (positive_prompts.size() != negative_prompts.size()) {
+    if (!params.cvector_unpaired && positive_prompts.size() != negative_prompts.size()) {
         fprintf(stderr, "number of positive and negative prompts must be equal\n");
         return 1;
     }
-    if (positive_prompts.empty()) {
+    if (positive_prompts.empty() || negative_prompts.empty()) {
         fprintf(stderr, "must provide at least one prompt pair\n");
         return 1;
     }
@@ -414,7 +611,20 @@ int main(int argc, char ** argv) {
     }
 
 
+    const bool use_icv = params.cvector_dimre_method == DIMRE_METHOD_ICV;
+
+    if (params.cvector_unpaired && params.cvector_dimre_method != DIMRE_METHOD_MEAN) {
+        // a single mean-difference row per layer: PCA is meaningless here
+        fprintf(stderr, "--unpaired requires --method mean\n");
+        return 1;
+    }
+    if (use_icv && !params.cvector_last_token) {
+        fprintf(stderr, "--method icv requires --last-token (one last-token difference per pair)\n");
+        return 1;
+    }
+
     callback_data cb_data;
+    cb_data.il_lo = use_icv ? 1 : 0;
 
     // pass the callback to the backend scheduler
     // it will be executed for each node during the graph computation
@@ -444,7 +654,53 @@ int main(int argc, char ** argv) {
     train_context ctx_train(n_embd, n_layers);
 
     // load and prepare entries for training
-    prepare_entries(params, ctx_train);
+    if (prepare_entries(params, ctx_train)) {
+        return 1;
+    }
+
+    if (params.cvector_unpaired) {
+        // direction[il] = mean_j h_il(y_j)[last] - mean_i h_il(x_i)[last]
+        // (positive file = y / targets, negative file = x / sources)
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const bool add_bos = llama_vocab_get_add_bos(vocab);
+        std::vector<std::vector<float>> mean_pos(n_layers - 1, std::vector<float>(n_embd, 0.0f));
+        std::vector<std::vector<float>> mean_neg(n_layers - 1, std::vector<float>(n_embd, 0.0f));
+
+        auto accumulate = [&](const std::string & text, bool is_pos, std::vector<std::vector<float>> & acc, size_t count) -> bool {
+            std::vector<llama_token> toks = common_tokenize(ctx, text, add_bos, true);
+            cb_data.n_layers    = n_layers;
+            cb_data.n_tokens    = toks.size();
+            cb_data.is_eval_pos = is_pos;
+            if (!get_hidden_layers(ctx, toks)) {
+                return false;
+            }
+            const auto & v = is_pos ? cb_data.v_pos : cb_data.v_neg;
+            GGML_ASSERT((int) v.size() == n_layers - 1);
+            for (int il = 0; il < n_layers - 1; il++) {
+                const float * row = (const float *) v[il]->data + (toks.size() - 1) * n_embd;
+                for (int j = 0; j < n_embd; j++) {
+                    acc[il][j] += row[j] / (float) count;
+                }
+            }
+            cb_data.reset();
+            return true;
+        };
+
+        for (const auto & s : ctx_train.positive_entries) {
+            if (!accumulate(s, true,  mean_pos, ctx_train.positive_entries.size())) return 1;
+        }
+        for (const auto & s : ctx_train.negative_entries) {
+            if (!accumulate(s, false, mean_neg, ctx_train.negative_entries.size())) return 1;
+        }
+        for (int il = 0; il < n_layers - 1; il++) {
+            auto & d = ctx_train.v_diff_tmp[il];
+            d.resize(n_embd * sizeof(float));
+            float * p = (float *) d.data();
+            for (int j = 0; j < n_embd; j++) {
+                p[j] = mean_pos[il][j] - mean_neg[il][j];
+            }
+        }
+    } else {
 
     // we have to pretokenize everything because otherwise we don't know how much overhead to allocate ctx_diffs_wrapped
     std::vector<tokenized_prompt> tokenized_prompts;
@@ -477,8 +733,10 @@ int main(int argc, char ** argv) {
         success = get_hidden_layers(ctx, t.tokens_neg);
         if (!success) break;
 
-        // calculate diff and remove all zero rows
-        auto v_diff_filtered = cb_data.calc_diff();
+        // calculate diff: either all positions (zero rows removed) or last real token only
+        auto v_diff_filtered = params.cvector_last_token
+            ? cb_data.calc_diff_last(t.n_pos - 1, t.n_neg - 1)
+            : cb_data.calc_diff();
 
         // save & concat the filtered v_diff to ctx_train
         ctx_train.concat_diff_tmp(v_diff_filtered);
@@ -487,24 +745,32 @@ int main(int argc, char ** argv) {
         cb_data.reset();
     }
 
+    } // !unpaired
+
     // done with the model, we can now free it to make gain some memory
     printf("Done evaluate prompts, unload model...\n");
 
     bool use_pca = params.cvector_dimre_method == DIMRE_METHOD_PCA;
 
-    // prepare ctx_train for PCA
-    ctx_train.build_v_diff(use_pca);
-
-    if (use_pca) {
-        // run PCA
-        PCA::pca_params pca_params;
-        pca_params.n_threads    = params.cpuparams.n_threads;
-        pca_params.n_batch      = params.n_pca_batch;
-        pca_params.n_iterations = params.n_pca_iterations;
-        PCA::run_pca(pca_params, ctx_train.v_diff, ctx_train.v_final);
+    if (use_icv) {
+        if (!run_icv(ctx_train, cb_data.hnorm_sum, cb_data.hnorm_n)) {
+            return 1;
+        }
     } else {
-        // run mean
-        mean::run(ctx_train.v_diff, ctx_train.v_final);
+        // prepare ctx_train for PCA
+        ctx_train.build_v_diff(use_pca);
+
+        if (use_pca) {
+            // run PCA
+            PCA::pca_params pca_params;
+            pca_params.n_threads    = params.cpuparams.n_threads;
+            pca_params.n_batch      = params.n_pca_batch;
+            pca_params.n_iterations = params.n_pca_iterations;
+            PCA::run_pca(pca_params, ctx_train.v_diff, ctx_train.v_final);
+        } else {
+            // run mean
+            mean::run(ctx_train.v_diff, ctx_train.v_final);
+        }
     }
 
     // write output vectors to gguf

@@ -24,7 +24,19 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+        if (!renorm) {
+            cur = ggml_add(ctx, cur, layer_dir);
+        } else {
+            // per-token L2 norms (over the embedding dimension), shape [1, n_tokens, ...]
+            ggml_tensor * ss0  = ggml_sum_rows(ctx, ggml_sqr(ctx, cur));
+            ggml_tensor * norm0 = ggml_sqrt(ctx, ss0);
+
+            ggml_tensor * shifted = ggml_add(ctx, cur, layer_dir);
+            ggml_tensor * ss1     = ggml_sum_rows(ctx, ggml_sqr(ctx, shifted));
+            ggml_tensor * norm1   = ggml_sqrt(ctx, ggml_scale_bias(ctx, ss1, 1.0f, 1e-12f)); // eps: avoid 0/0
+
+            cur = ggml_mul(ctx, shifted, ggml_div(ctx, norm0, norm1));
+        }
     }
 
     return cur;

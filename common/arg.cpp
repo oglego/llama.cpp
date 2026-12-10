@@ -3008,6 +3008,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--control-vector-renorm"},
+        "after adding a control vector, rescale each hidden state to its original L2 norm (as in In-Context Vectors)",
+        [](common_params & params) {
+            params.control_vector_renorm = true;
+        }
+    ));
+    add_opt(common_arg(
         {"--control-vector-layer-range"}, "START", "END",
         "layer range to apply the control vector(s) to, start and end inclusive",
         [](common_params & params, const std::string & start, const std::string & end) {
@@ -3934,11 +3941,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_CVECTOR_GENERATOR}));
     add_opt(common_arg(
-        {"--method"}, "{pca, mean}",
+        {"--last-token"},
+        "use only the last token's hidden state of each prompt, instead of every position (ICV-style)",
+        [](common_params & params) {
+            params.cvector_last_token = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CVECTOR_GENERATOR}));
+    add_opt(common_arg(
+        {"--unpaired"},
+        "positive/negative files may differ in length and are not aligned; direction = mean(pos) - mean(neg) at the last token (implies --last-token, --method mean)",
+        [](common_params & params) {
+            params.cvector_unpaired   = true;
+            params.cvector_last_token = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CVECTOR_GENERATOR}));
+    add_opt(common_arg(
+        {"--method"}, "{pca, mean, icv}",
         "dimensionality reduction method to be used (default: pca)",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "pca") { params.cvector_dimre_method = DIMRE_METHOD_PCA; }
             else if (value == "mean") { params.cvector_dimre_method = DIMRE_METHOD_MEAN; }
+            else if (value == "icv")  { params.cvector_dimre_method = DIMRE_METHOD_ICV;  }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_examples({LLAMA_EXAMPLE_CVECTOR_GENERATOR}));

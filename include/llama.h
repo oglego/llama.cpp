@@ -773,6 +773,13 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // If renorm is true, a control vector is applied so that the L2 norm of every hidden state is preserved:
+    //   h' = (h + v) * |h| / |h + v|
+    // (as in "In-Context Vectors", Liu et al. 2023). Call before decoding. Default: false.
+    LLAMA_API int32_t llama_set_adapter_cvec_renorm(
+            struct llama_context * ctx,
+                            bool   renorm);
+
     //
     // Memory
     //

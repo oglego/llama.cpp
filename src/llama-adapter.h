@@ -27,6 +27,10 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    // if true, keep the L2 norm of every hidden state unchanged after adding the vector:
+    //   h' = (h + v) * |h| / |h + v|        (In-Context Vectors, Liu et al. 2023, eq. 5-6)
+    bool renorm = false;
+
 private:
     bool init(const llama_model & model);
 

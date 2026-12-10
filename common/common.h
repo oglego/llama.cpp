@@ -142,6 +142,7 @@ enum common_sampler_type {
 enum dimre_method {
     DIMRE_METHOD_PCA,
     DIMRE_METHOD_MEAN,
+    DIMRE_METHOD_ICV,
 };
 
 enum common_conversation_mode {
@@ -568,6 +569,7 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    bool control_vector_renorm = false;      // preserve per-token hidden-state norm when applying control vectors
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -776,6 +778,8 @@ struct common_params {
     int n_pca_batch = 100;
     int n_pca_iterations = 1000;
     dimre_method cvector_dimre_method = DIMRE_METHOD_PCA;
+    bool cvector_last_token = false; // use only the last real token of each prompt (ICV-style)
+    bool cvector_unpaired   = false; // positive/negative files need not be aligned: mean(pos) - mean(neg), last token
     std::string cvector_positive_file = "tools/cvector-generator/positive.txt";
     std::string cvector_negative_file = "tools/cvector-generator/negative.txt";
 
