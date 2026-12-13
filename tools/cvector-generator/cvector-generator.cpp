@@ -48,6 +48,7 @@ static void print_usage(int, char ** argv) {
     printf("\n    with GPU:   %s -m ./llama-3.Q4_K_M.gguf -ngl 99\n", argv[0]);
     printf("\n    advanced:   %s -m ./llama-3.Q4_K_M.gguf -ngl 99 --pca-iter 2000 --pca-batch 100\n", argv[0]);
     printf("\n    using mean: %s -m ./llama-3.Q4_K_M.gguf --method mean\n", argv[0]);
+    printf("\n    using icv:  %s -m ./llama-3.Q4_K_M.gguf --method icv\n", argv[0]);
     printf("\n");
 }
 
@@ -61,6 +62,7 @@ struct callback_data {
     int n_layers = 0;
     int n_tokens = 0;
     bool is_eval_pos = true;
+    bool is_icv = false;
 
     // each element of the vector correspond to one layer
     std::vector<struct ggml_tensor *> v_pos; // vector of matrices of size [n_embd, n_tokens]
@@ -81,11 +83,23 @@ struct callback_data {
             ctx_ggml = ggml_init(params_ggml);
         }
 
-        // copy tensor data
-        auto n_bytes = ggml_nbytes(t);
-        struct ggml_tensor * t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, t->ne[0], t->ne[1]);
-        t_layer->data = malloc(n_bytes); // TODO @ngxson : get rid of this malloc somehow
-        ggml_backend_tensor_get(t, t_layer->data, 0, n_bytes);
+        struct ggml_tensor * t_layer = nullptr;
+        if (is_icv) {
+            // slice only the final token: [n_embd, 1]
+            int n_embd = t->ne[0];
+            int last_idx = t->ne[1] - 1;
+            size_t row_bytes = n_embd * sizeof(float);
+            t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, n_embd, 1);
+            t_layer->data = malloc(row_bytes);
+            ggml_backend_tensor_get(t, t_layer->data, last_idx * row_bytes, row_bytes);
+        } else {
+            // copy tensor data
+            auto n_bytes = ggml_nbytes(t);
+            t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, t->ne[0], t->ne[1]);
+            t_layer->data = malloc(n_bytes); // TODO @ngxson : get rid of this malloc somehow
+            ggml_backend_tensor_get(t, t_layer->data, 0, n_bytes);
+        }
+
         ggml_set_name(t_layer, ggml_get_name(t));
         //print_debug_tensor(t_layer);
 
@@ -228,6 +242,32 @@ struct train_context {
         }
     }
 
+    void center_diff_tmp() {
+        for (int il = 0; il < n_layers - 1; il++) {
+            auto & diff_tmp = v_diff_tmp[il];
+            int n_elem = diff_tmp.size() / sizeof(float);
+            int n_rows = n_elem / n_embd;
+            if (n_rows <= 1) continue;
+
+            float * arr = (float *) diff_tmp.data();
+            std::vector<float> mean(n_embd, 0.0f);
+
+            for (int ir = 0; ir < n_rows; ++ir) {
+                for (int ic = 0; ic < n_embd; ++ic) {
+                    mean[ic] += arr[ir * n_embd + ic];
+                }
+            }
+            for (int ic = 0; ic < n_embd; ++ic) {
+                mean[ic] /= (float) n_rows;
+            }
+            for (int ir = 0; ir < n_rows; ++ir) {
+                for (int ic = 0; ic < n_embd; ++ic) {
+                    arr[ir * n_embd + ic] -= mean[ic];
+                }
+            }
+        }
+    }
+
     // build the v_diff tensors from v_diff_tmp (v_diff need to be transposed)
     // TODO @ngxson : maybe add option NOT to transpose v_diff; will be useful for "mean" method
     void build_v_diff(bool transpose) {
@@ -262,6 +302,28 @@ struct train_context {
         }
     }
 
+    // flip PCA direction if average dot product with diff rows is negative
+    void align_sign() {
+        for (int il = 0; il < n_layers - 1; ++il) {
+            struct ggml_tensor * diff = v_diff[il];
+            struct ggml_tensor * dir  = v_final[il];
+            int n_rows = diff->ne[0];
+            float * dir_data = (float *) dir->data;
+
+            double dot_sum = 0.0;
+            for (int ir = 0; ir < n_rows; ++ir) {
+                for (int ic = 0; ic < n_embd; ++ic) {
+                    dot_sum += (double) ggml_get_f32_nd(diff, ir, ic, 0, 0) * (double) dir_data[ic];
+                }
+            }
+            if (dot_sum < 0.0) {
+                for (int ic = 0; ic < n_embd; ++ic) {
+                    dir_data[ic] = -dir_data[ic];
+                }
+            }
+        }
+    }
+
     ~train_context() {
         for (auto ptr : v_final) free(ptr->data);
         for (auto ptr : v_diff) free(ptr->data);
@@ -275,15 +337,19 @@ struct tokenized_prompt {
     std::vector<llama_token> tokens_neg;
     size_t max_seq_len;
 
-    tokenized_prompt(llama_context * ctx, std::string pos, std::string neg) {
+    tokenized_prompt(llama_context * ctx, std::string pos, std::string neg, bool pad = true) {
         const llama_model * model = llama_get_model(ctx);
         const llama_vocab * vocab = llama_model_get_vocab(model);
         const bool add_bos = llama_vocab_get_add_bos(vocab);
         tokens_pos = common_tokenize(ctx, pos, add_bos, true);
-        tokens_neg = common_tokenize(ctx, neg, add_bos, true);
+        if (!neg.empty()) {
+            tokens_neg = common_tokenize(ctx, neg, add_bos, true);
+        }
         max_seq_len = std::max(tokens_pos.size(), tokens_neg.size());
-        padding_seq(ctx, tokens_pos, max_seq_len);
-        padding_seq(ctx, tokens_neg, max_seq_len);
+        if (pad) {
+            padding_seq(ctx, tokens_pos, max_seq_len);
+            padding_seq(ctx, tokens_neg, max_seq_len);
+        }
     }
 
     void padding_seq(llama_context * ctx, std::vector<llama_token> & tokens, size_t len) {
@@ -379,19 +445,25 @@ static void export_gguf(const std::vector<struct ggml_tensor *> & v_ctrl, const 
  * Then format each pair of prompt + completion to make an entry.
  */
 static int prepare_entries(common_params & params, train_context & ctx_train) {
-    // load prompts
+    bool is_icv = params.cvector_dimre_method == DIMRE_METHOD_ICV;
     std::vector<std::string> positive_prompts = ctrlvec_load_prompt_file(params.cvector_positive_file, true);
-    std::vector<std::string> negative_prompts = ctrlvec_load_prompt_file(params.cvector_negative_file, true);
-    if (positive_prompts.size() != negative_prompts.size()) {
-        fprintf(stderr, "number of positive and negative prompts must be equal\n");
-        return 1;
-    }
     if (positive_prompts.empty()) {
-        fprintf(stderr, "must provide at least one prompt pair\n");
+        fprintf(stderr, "must provide at least one prompt\n");
         return 1;
     }
     ctx_train.positive_entries = positive_prompts;
-    ctx_train.negative_entries = negative_prompts;
+
+    if (!params.cvector_negative_file.empty()) {
+        std::vector<std::string> negative_prompts = ctrlvec_load_prompt_file(params.cvector_negative_file, true);
+        if (positive_prompts.size() != negative_prompts.size()) {
+            fprintf(stderr, "number of positive and negative prompts must be equal\n");
+            return 1;
+        }
+        ctx_train.negative_entries = negative_prompts;
+    } else if (!is_icv) {
+        fprintf(stderr, "number of positive and negative prompts must be equal\n");
+        return 1;
+    }
     return 0;
 }
 
@@ -444,70 +516,82 @@ int main(int argc, char ** argv) {
     train_context ctx_train(n_embd, n_layers);
 
     // load and prepare entries for training
-    prepare_entries(params, ctx_train);
+    if (prepare_entries(params, ctx_train) != 0) {
+        return 1;
+    }
 
     // we have to pretokenize everything because otherwise we don't know how much overhead to allocate ctx_diffs_wrapped
+    bool is_icv = params.cvector_dimre_method == DIMRE_METHOD_ICV;
+    cb_data.is_icv = is_icv;
+
     std::vector<tokenized_prompt> tokenized_prompts;
     size_t n_total_tokens = 0;
     for (size_t i = 0; i < ctx_train.positive_entries.size(); ++i) {
-        tokenized_prompt t(ctx, ctx_train.positive_entries[i], ctx_train.negative_entries[i]);
-        n_total_tokens += 2 * t.max_seq_len;
+        std::string neg = i < ctx_train.negative_entries.size() ? ctx_train.negative_entries[i] : "";
+        tokenized_prompt t(ctx, ctx_train.positive_entries[i], neg, !is_icv);
+        n_total_tokens += t.tokens_pos.size() + t.tokens_neg.size();
         tokenized_prompts.push_back(std::move(t));
     }
 
     std::cout << "n_total_tokens: " << n_total_tokens << std::endl;
 
-    for(size_t i = 0; i < ctx_train.positive_entries.size(); ++i) {
+    for (size_t i = 0; i < ctx_train.positive_entries.size(); ++i) {
         bool success = false;
-        tokenized_prompt t = tokenized_prompts[i];
+        tokenized_prompt & t = tokenized_prompts[i];
         cb_data.n_layers = n_layers;
-        cb_data.n_tokens = t.max_seq_len;
 
-        printf("Evaluating prompt[%d/%d]: \"%s\" - \"%s\" (%d tokens)\n",
-            (int) i+1, (int) ctx_train.positive_entries.size(),
-            tokens_to_str(ctx, t.tokens_pos.cbegin(), t.tokens_pos.cend()).c_str(),
-            tokens_to_str(ctx, t.tokens_neg.cbegin(), t.tokens_neg.cend()).c_str(),
-            (int) t.max_seq_len);
+        printf("Evaluating prompt[%d/%d] (%d pos tokens, %d neg tokens)\n",
+            (int) i + 1, (int) ctx_train.positive_entries.size(),
+            (int) t.tokens_pos.size(), (int) t.tokens_neg.size());
 
         cb_data.is_eval_pos = true;
+        cb_data.n_tokens = t.tokens_pos.size();
         success = get_hidden_layers(ctx, t.tokens_pos);
         if (!success) break;
 
-        cb_data.is_eval_pos = false;
-        success = get_hidden_layers(ctx, t.tokens_neg);
-        if (!success) break;
+        if (is_icv && t.tokens_neg.empty()) {
+            // drop the final layer to match (n_layers - 1) expected by concat_diff_tmp
+            GGML_ASSERT((int) cb_data.v_pos.size() >= n_layers - 1);
+            std::vector<struct ggml_tensor *> pos_layers(cb_data.v_pos.begin(), cb_data.v_pos.begin() + (n_layers - 1));
+            ctx_train.concat_diff_tmp(pos_layers);
+        } else {
+            // paired ICV or standard control vector
+            cb_data.is_eval_pos = false;
+            cb_data.n_tokens = t.tokens_neg.size();
+            success = get_hidden_layers(ctx, t.tokens_neg);
+            if (!success) break;
 
-        // calculate diff and remove all zero rows
-        auto v_diff_filtered = cb_data.calc_diff();
+            auto v_diff_filtered = cb_data.calc_diff();
+            ctx_train.concat_diff_tmp(v_diff_filtered);
+        }
 
-        // save & concat the filtered v_diff to ctx_train
-        ctx_train.concat_diff_tmp(v_diff_filtered);
-
-        // reset for next iteration
         cb_data.reset();
     }
 
-    // done with the model, we can now free it to make gain some memory
     printf("Done evaluate prompts, unload model...\n");
 
-    bool use_pca = params.cvector_dimre_method == DIMRE_METHOD_PCA;
+    // both PCA and ICV require transposed v_diff [n_rows, n_embd] for PCA::run_pca
+    bool use_pca = (params.cvector_dimre_method == DIMRE_METHOD_PCA) || is_icv;
 
-    // prepare ctx_train for PCA
+    if (is_icv && ctx_train.negative_entries.empty()) {
+        ctx_train.center_diff_tmp();
+    }
+
     ctx_train.build_v_diff(use_pca);
 
     if (use_pca) {
-        // run PCA
         PCA::pca_params pca_params;
         pca_params.n_threads    = params.cpuparams.n_threads;
         pca_params.n_batch      = params.n_pca_batch;
         pca_params.n_iterations = params.n_pca_iterations;
         PCA::run_pca(pca_params, ctx_train.v_diff, ctx_train.v_final);
+        if (is_icv && !ctx_train.negative_entries.empty()) {
+            ctx_train.align_sign();
+        }
     } else {
-        // run mean
         mean::run(ctx_train.v_diff, ctx_train.v_final);
     }
 
-    // write output vectors to gguf
     export_gguf(ctx_train.v_final, params.out_file, model_hint);
 
     llama_backend_free();

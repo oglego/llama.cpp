@@ -142,6 +142,7 @@ enum common_sampler_type {
 enum dimre_method {
     DIMRE_METHOD_PCA,
     DIMRE_METHOD_MEAN,
+    DIMRE_METHOD_ICV,
 };
 
 enum common_conversation_mode {

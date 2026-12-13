@@ -3954,11 +3954,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_CVECTOR_GENERATOR}));
     add_opt(common_arg(
-        {"--method"}, "{pca, mean}",
+        {"--method"}, "{pca, mean, icv}",
         "dimensionality reduction method to be used (default: pca)",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "pca") { params.cvector_dimre_method = DIMRE_METHOD_PCA; }
             else if (value == "mean") { params.cvector_dimre_method = DIMRE_METHOD_MEAN; }
+            else if (value == "icv") { params.cvector_dimre_method = DIMRE_METHOD_ICV; }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_examples({LLAMA_EXAMPLE_CVECTOR_GENERATOR}));
