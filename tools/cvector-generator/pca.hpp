@@ -167,11 +167,12 @@ static struct ggml_cgraph * build_graph_piter(
         ggml_set_name(b_tensor, "b_tensor");
 
         // normalize
-        b_tensor = ggml_div_inplace(ctx0,
+        b_tensor = ggml_div(ctx0,
             b_tensor,
             ggml_sqrt_inplace(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, b_tensor)))
         );
         ggml_format_name(b_tensor, "b_tensor_norm_%d", i);
+        ggml_set_output(b_tensor);
 
         // calculate distance(new eigenvector - old eigenvector)
         // we don't use ggml_sub because it may not be implemented on GPU backend
@@ -253,6 +254,7 @@ static void power_iteration(
     struct pca_result result;
     struct ggml_tensor * last_eigenvector = NULL;
 
+    bool converged = false;
     int n_iters = params.n_iterations / params.n_batch; // more batch, fewer iterations
     for (int iter = 0; iter < n_iters; ++iter) {
         bool calc_square = (iter == 0); // only need to calculate square for first iteration
@@ -263,8 +265,13 @@ static void power_iteration(
         for (size_t k = 0; k < result.distances.size(); ++k) {
             last_eigenvector = result.eigenvectors[k];
             if (result.distances[k] < params.tolerance) {
+                converged = true;
                 break; // done
             }
+        }
+
+        if (converged) {
+            break;
         }
 
         if (calc_square) {
